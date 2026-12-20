@@ -82,7 +82,48 @@ ReadBootVideo (UINT64 Video[6])
   }
   if (Status == EFI_NOT_FOUND) { return EFI_SUCCESS; }
   if (EFI_ERROR (Status)) { return Status; }
-  return DarwinBootVideoFromGop (Gop, Video);
+  Status = DarwinBootVideoFromGop (Gop, Video);
+  if (Status == EFI_UNSUPPORTED) {
+    CONST EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info = (Gop->Mode != NULL) ? Gop->Mode->Info : NULL;
+    Print (L"DARWINBOOT: GOP unsupported format=%u %ux%u ppsl=%u base=0x%lx size=0x%lx\n",
+           (Info != NULL) ? (UINT32)Info->PixelFormat : 0xffffffffU,
+           (Info != NULL) ? Info->HorizontalResolution : 0,
+           (Info != NULL) ? Info->VerticalResolution : 0,
+           (Info != NULL) ? Info->PixelsPerScanLine : 0,
+           (Gop->Mode != NULL) ? Gop->Mode->FrameBufferBase : 0,
+           (Gop->Mode != NULL) ? Gop->Mode->FrameBufferSize : 0);
+    if ((Info != NULL) && (Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) &&
+        (Info->HorizontalResolution != 0) && (Info->VerticalResolution != 0) &&
+        (Info->PixelsPerScanLine >= Info->HorizontalResolution)) {
+      UINT64 RowBytes = (UINT64)Info->PixelsPerScanLine * 4;
+      if ((Info->VerticalResolution <= MAX_UINT64 / RowBytes) &&
+          (Gop->Mode->FrameBufferBase != 0) && ((Gop->Mode->FrameBufferBase & 3) == 0) &&
+          (Gop->Mode->FrameBufferSize >= RowBytes * Info->VerticalResolution) &&
+          (Gop->Mode->FrameBufferBase <= MAX_UINT64 - Gop->Mode->FrameBufferSize)) {
+        Video[0] = Gop->Mode->FrameBufferBase;
+        Video[1] = 1;
+        Video[2] = RowBytes;
+        Video[3] = Info->HorizontalResolution;
+        Video[4] = Info->VerticalResolution;
+        Video[5] = 32;
+        Print (L"DARWINBOOT: GOP accepted as RGBX32 fallback\n");
+        return EFI_SUCCESS;
+      }
+    }
+    ZeroMem (Video, 6 * sizeof (*Video));
+    Print (L"DARWINBOOT: continuing headless without linear GOP framebuffer\n");
+    return EFI_SUCCESS;
+  }
+  if (!EFI_ERROR (Status) && (Gop->Mode != NULL) && (Gop->Mode->Info != NULL)) {
+    Print (L"DARWINBOOT: GOP format=%u %ux%u ppsl=%u base=0x%lx size=0x%lx\n",
+           (UINT32)Gop->Mode->Info->PixelFormat,
+           Gop->Mode->Info->HorizontalResolution,
+           Gop->Mode->Info->VerticalResolution,
+           Gop->Mode->Info->PixelsPerScanLine,
+           Gop->Mode->FrameBufferBase,
+           Gop->Mode->FrameBufferSize);
+  }
+  return Status;
 }
 
 STATIC
@@ -1031,8 +1072,8 @@ Boot (
   (VOID)This;
   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
   if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
-      (DarwinCurrentEl () != 4)) {
-    Print (L"DARWINBOOT: unsupported inputs or exception level; firmware retained\n");
+      ((DarwinCurrentEl () != 4) && (DarwinCurrentEl () != 8))) {
+    Print (L"DARWINBOOT: unsupported inputs or exception level EL%lu; firmware retained\n", (UINT64)(DarwinCurrentEl () >> 2));
     return EFI_UNSUPPORTED;
   }
   if (!RamdiskLayout (Request->Ramdisk, Request->RamdiskSize, &RamdiskExpandedSize, &RamdiskPacked)) {
@@ -1367,6 +1408,54 @@ Boot (
   }
   Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
          Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
+  {
+    UINT64  El = DarwinCurrentEl ();
+    UINT64  Mmfr0 = READ_SYSREG (id_aa64mmfr0_el1);
+    UINT64  TGran4 = (Mmfr0 >> 28) & 0xF;
+    UINT64  TGran16 = (Mmfr0 >> 20) & 0xF;
+    UINT64  Isar2;
+    UINT64  RunBytes;
+    UINT64  End;
+    UINTN   OtherOff;
+    BOOLEAN Continued;
+    CONST EFI_MEMORY_DESCRIPTOR *Desc;
+    CONST EFI_MEMORY_DESCRIPTOR *Other;
+
+    __asm__ volatile ("mrs %0, S3_0_C0_C6_2" : "=r" (Isar2));
+    Print (L"DARWINBOOT: CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n",
+           El >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1));
+    if (El == 8) {
+      Print (L"DARWINBOOT: HCR_EL2 0x%lx  SCTLR_EL2 0x%lx\n",
+             READ_SYSREG (hcr_el2), READ_SYSREG (sctlr_el2));
+    }
+    Print (L"DARWINBOOT: ID_AA64MMFR0_EL1 0x%lx (PARange %lu, TGran4 %lu, TGran16 %lu)\n",
+           Mmfr0, Mmfr0 & 0xF, TGran4, TGran16);
+    Print (L"DARWINBOOT: ID_AA64PFR0_EL1 0x%lx  ID_AA64ISAR0_EL1 0x%lx\n",
+           READ_SYSREG (id_aa64pfr0_el1), READ_SYSREG (id_aa64isar0_el1));
+    Print (L"DARWINBOOT: ID_AA64ISAR1_EL1 0x%lx  ID_AA64ISAR2_EL1 0x%lx\n",
+           READ_SYSREG (id_aa64isar1_el1), Isar2);
+    for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
+      Desc = (CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset);
+      if ((Desc->Type != EfiConventionalMemory) || (Desc->NumberOfPages == 0)) { continue; }
+      Continued = FALSE;
+      for (OtherOff = 0; OtherOff + Stride <= MapSize; OtherOff += Stride) {
+        Other = (CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + OtherOff);
+        if ((Other->Type == EfiConventionalMemory) && (Other->NumberOfPages != 0) &&
+            (Other->NumberOfPages < (MAX_UINT64 - Other->PhysicalStart) / EFI_PAGE_SIZE) &&
+            (Other->PhysicalStart + EFI_PAGES_TO_SIZE (Other->NumberOfPages) == Desc->PhysicalStart)) {
+          Continued = TRUE;
+          break;
+        }
+      }
+      if (Continued) { continue; }
+      End = RunEnd (Map, MapSize, Stride, Desc->PhysicalStart,
+                    Desc->PhysicalStart + EFI_PAGES_TO_SIZE (Desc->NumberOfPages));
+      RunBytes = End - Desc->PhysicalStart;
+      if (RunBytes >= SIZE_64MB) {
+        Print (L"DARWINBOOT: conv-ram 0x%lx + 0x%lx\n", Desc->PhysicalStart, RunBytes);
+      }
+    }
+  }
   Print (L"DARWINBOOT: command line: %a\n", CommandLine);
   Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
 

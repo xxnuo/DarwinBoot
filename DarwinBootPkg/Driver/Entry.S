@@ -25,7 +25,7 @@ ASM_FUNC(DarwinFlush)
   ret
 
 // x0=boot_args PA, x1=entry PA, x2=owned PA, x3=owned size, x4=frame buffer
-// PA (0 for none), x5=its size in bytes. EL1 only.
+// PA (0 for none), x5=its size in bytes. EL1 or EL2 (drops to EL1h).
 ASM_FUNC(DarwinEnter)
   msr daifset, #15
   mrs x6, ctr_el0
@@ -78,9 +78,22 @@ ASM_FUNC(DarwinEnter)
   cmp x4, x5
   b.lo 1b
   dsb sy
+  // Clean DarwinEnter's own code lines to PoC before disabling MMU/caches.
+  adr x4, DarwinEnter
+  bic x4, x4, x7
+  add x5, x4, #512
+7:
+  dc civac, x4
+  add x4, x4, x6
+  cmp x4, x5
+  b.lo 7b
+  dsb sy
   ic iallu
   dsb sy
   isb
+  mrs x4, CurrentEL
+  cmp x4, #8
+  b.eq Ldrop_el2
   mrs x4, sctlr_el1
   bic x4, x4, #1
   bic x4, x4, #4
@@ -91,3 +104,53 @@ ASM_FUNC(DarwinEnter)
   dsb sy
   isb
   br x1
+
+Ldrop_el2:
+  mrs x4, sctlr_el2
+  bic x4, x4, #1
+  bic x4, x4, #4
+  bic x4, x4, #0x1000
+  msr sctlr_el2, x4
+  isb
+  mov x4, #(1 << 31)              // HCR_EL2.RW (AArch64 EL1)
+  mov x5, #((1 << 8) | (1 << 9))  // HCR_EL2.APK (bit 40) | API (bit 41)
+  orr x4, x4, x5, lsl #32
+  msr hcr_el2, x4
+  isb
+  mov x4, #0x33ff                 // CPTR_EL2: RES1 bits, TFP=0 (no FP/SIMD traps)
+  msr cptr_el2, x4
+  msr hstr_el2, xzr
+  mov x4, #3                      // CNTHCTL_EL2: EL1PCTEN | EL1PCEN
+  msr cnthctl_el2, x4
+  msr cntvoff_el2, xzr
+  mrs x4, midr_el1
+  msr vpidr_el2, x4
+  mrs x4, mpidr_el1
+  msr vmpidr_el2, x4
+  mrs x4, id_aa64pfr0_el1
+  ubfx x4, x4, #24, #4
+  cbz x4, 6f
+  mov x4, #0xf
+  msr S3_4_C12_C9_5, x4           // ICC_SRE_EL2 = SRE | DFB | DIB | Enable
+  isb
+  msr S3_4_C12_C11_0, xzr         // ICH_HCR_EL2 = 0
+6:
+  mrs x4, sctlr_el1
+  bic x4, x4, #1                  // M = 0
+  bic x4, x4, #2                  // A = 0
+  bic x4, x4, #4                  // C = 0
+  bic x4, x4, #0x1000             // I = 0
+  bic x4, x4, #(1 << 19)          // WXN = 0
+  bic x4, x4, #((1 << 24) | (1 << 25)) // E0E = 0, EE = 0
+  msr sctlr_el1, x4
+  isb
+  tlbi alle2
+  tlbi vmalle1
+  dsb sy
+  isb
+  mov x4, #0x3c5                  // DAIF masked, EL1h
+  msr spsr_el2, x4
+  msr elr_el2, x1
+  dsb sy
+  isb
+  eret
