@@ -38,6 +38,8 @@
   gEfiGraphicsOutputProtocolGuid ## CONSUMES
   gEfiBlockIoProtocolGuid ## SOMETIMES_CONSUMES
   gEfiDecompressProtocolGuid ## SOMETIMES_CONSUMES
+  gEfiDevicePathProtocolGuid ## SOMETIMES_CONSUMES
+  gEfiPciIoProtocolGuid ## SOMETIMES_CONSUMES
 
 [Guids]
   gEfiFileInfoGuid

@@ -12,9 +12,12 @@
 #include <Protocol/UniXNULoader.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/Decompress.h>
+#include <Protocol/DevicePath.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/GraphicsOutput.h>
+#include <Protocol/PciIo.h>
 #include <Protocol/SimpleFileSystem.h>
+#include <IndustryStandard/Acpi.h>
 #include "BootArgs.h"
 #include "BootVideo.h"
 #include "PackedRamdisk.h"
@@ -68,6 +71,251 @@ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
 STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
 STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
 
+STATIC EFI_GUID mFdtTableGuid = {
+  0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 }
+};
+
+STATIC EFI_GUID mNvidiaPciRootBridgeCfgIoGuid = {
+  0xbcb96ec9, 0xa3f3, 0x414f, { 0x9b, 0xc0, 0x9c, 0xd9, 0x68, 0xf2, 0x0a, 0x39 }
+};
+
+STATIC
+BOOLEAN
+FdtReadCells (CONST UINT8 *Data, UINT32 Len, UINT32 Cells, UINT64 *Out)
+{
+  if ((Cells == 1) && (Len == 4)) { *Out = DarwinBe32 (Data); return TRUE; }
+  if ((Cells == 2) && (Len == 8)) { *Out = DarwinBe64 (Data); return TRUE; }
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+ReadFdtSimpleFramebuffer (UINT64 Video[6])
+{
+  VOID         *FdtPtr = NULL;
+  CONST UINT8  *Fdt;
+  UINT32        Total, StructOffset, StringsOffset, StringsSize, StructSize;
+  CONST UINT8  *Struct;
+  CONST UINT8  *Strings;
+  UINT32        End;
+  UINT32        Pos;
+  UINT32        Depth;
+  BOOLEAN       InChosen, InFb, FbFound, StatusOk, FormatOk;
+  UINT32        FbWidth = 0, FbHeight = 0, FbStride = 0, FbMemPhandle = 0;
+  UINT64        FbBase = 0, FbSize = 0;
+  UINT32        ChosenAddrCells = 2, ChosenSizeCells = 2;
+
+  if (EFI_ERROR (EfiGetSystemConfigurationTable (&mFdtTableGuid, &FdtPtr)) || (FdtPtr == NULL)) {
+    return FALSE;
+  }
+  Fdt = (CONST UINT8 *)FdtPtr;
+  if (DarwinBe32 (Fdt) != 0xD00DFEED) { return FALSE; }
+  Total = DarwinBe32 (Fdt + 4);
+  StructOffset = DarwinBe32 (Fdt + 8);
+  StringsOffset = DarwinBe32 (Fdt + 12);
+  StringsSize = DarwinBe32 (Fdt + 32);
+  StructSize = DarwinBe32 (Fdt + 36);
+  if ((Total < 40) || (Total > DARWIN_FDT_LIMIT) ||
+      (DarwinBe32 (Fdt + 20) < 17) || (DarwinBe32 (Fdt + 24) > 17) ||
+      (StructOffset & 3) || (StructSize & 3) ||
+      (StructOffset > Total) || (StructSize > Total - StructOffset) ||
+      (StringsOffset > Total) || (StringsSize > Total - StringsOffset)) {
+    return FALSE;
+  }
+  Struct = Fdt + StructOffset;
+  Strings = Fdt + StringsOffset;
+  End = StructSize;
+
+  // Pass 1: locate /chosen/framebuffer.
+  Pos = 0;
+  Depth = 0;
+  InChosen = FALSE;
+  InFb = FALSE;
+  FbFound = FALSE;
+  StatusOk = TRUE;
+  FormatOk = FALSE;
+  while (Pos + 4 <= End) {
+    UINT32 Token = DarwinBe32 (Struct + Pos);
+    Pos += 4;
+    if (Token == 1) { // FDT_BEGIN_NODE
+      UINT32 NameStart = Pos;
+      while ((Pos < End) && (Struct[Pos] != 0)) { Pos++; }
+      if (Pos >= End) { return FALSE; }
+      CONST CHAR8 *Name = (CONST CHAR8 *)(Struct + NameStart);
+      UINTN NameLen = Pos - NameStart;
+      Pos++;
+      if ((End - Pos) < ((4 - (Pos & 3)) & 3)) { return FALSE; }
+      Pos += (4 - (Pos & 3)) & 3;
+      Depth++;
+      if ((Depth == 2) && (NameLen == 6) && (CompareMem (Name, "chosen", 6) == 0)) {
+        InChosen = TRUE;
+      } else if (InChosen && (Depth == 3) &&
+                 (((NameLen == 11) && (CompareMem (Name, "framebuffer", 11) == 0)) ||
+                  ((NameLen > 12) && (CompareMem (Name, "framebuffer@", 12) == 0)))) {
+        InFb = TRUE;
+        FbFound = TRUE;
+      }
+    } else if (Token == 2) { // FDT_END_NODE
+      if (Depth == 0) { return FALSE; }
+      if (InFb && (Depth == 3)) { InFb = FALSE; }
+      if (InChosen && (Depth == 2)) { InChosen = FALSE; }
+      Depth--;
+    } else if (Token == 3) { // FDT_PROP
+      UINT32 Len, NameOff, Pad;
+      if (End - Pos < 8) { return FALSE; }
+      Len = DarwinBe32 (Struct + Pos);
+      NameOff = DarwinBe32 (Struct + Pos + 4);
+      Pos += 8;
+      if (Len > End - Pos) { return FALSE; }
+      Pad = (4 - (Len & 3)) & 3;
+      if (Pad > End - Pos - Len) { return FALSE; }
+      if (InChosen && (Depth == 2)) {
+        if (DarwinFdtName (Strings, StringsSize, NameOff, "#address-cells", sizeof ("#address-cells")) && (Len == 4)) {
+          ChosenAddrCells = DarwinBe32 (Struct + Pos);
+        } else if (DarwinFdtName (Strings, StringsSize, NameOff, "#size-cells", sizeof ("#size-cells")) && (Len == 4)) {
+          ChosenSizeCells = DarwinBe32 (Struct + Pos);
+        }
+      } else if (InFb && (Depth == 3)) {
+        if (DarwinFdtName (Strings, StringsSize, NameOff, "width", sizeof ("width")) && (Len == 4)) {
+          FbWidth = DarwinBe32 (Struct + Pos);
+        } else if (DarwinFdtName (Strings, StringsSize, NameOff, "height", sizeof ("height")) && (Len == 4)) {
+          FbHeight = DarwinBe32 (Struct + Pos);
+        } else if (DarwinFdtName (Strings, StringsSize, NameOff, "stride", sizeof ("stride")) && (Len == 4)) {
+          FbStride = DarwinBe32 (Struct + Pos);
+        } else if (DarwinFdtName (Strings, StringsSize, NameOff, "memory-region", sizeof ("memory-region")) && (Len == 4)) {
+          FbMemPhandle = DarwinBe32 (Struct + Pos);
+        } else if (DarwinFdtName (Strings, StringsSize, NameOff, "format", sizeof ("format"))) {
+          if ((Len == 9) && ((CompareMem (Struct + Pos, "x8r8g8b8", 9) == 0) ||
+                             (CompareMem (Struct + Pos, "a8r8g8b8", 9) == 0))) {
+            FormatOk = TRUE;
+          }
+        } else if (DarwinFdtName (Strings, StringsSize, NameOff, "status", sizeof ("status"))) {
+          StatusOk = ((Len == 5) && (CompareMem (Struct + Pos, "okay", 5) == 0)) ||
+                     ((Len == 3) && (CompareMem (Struct + Pos, "ok", 3) == 0));
+        } else if (DarwinFdtName (Strings, StringsSize, NameOff, "reg", sizeof ("reg"))) {
+          UINT32 ABytes = ChosenAddrCells * 4;
+          UINT32 SBytes = ChosenSizeCells * 4;
+          if (((ChosenAddrCells == 1) || (ChosenAddrCells == 2)) &&
+              ((ChosenSizeCells == 1) || (ChosenSizeCells == 2)) &&
+              (Len >= ABytes + SBytes)) {
+            FdtReadCells (Struct + Pos, ABytes, ChosenAddrCells, &FbBase);
+            FdtReadCells (Struct + Pos + ABytes, SBytes, ChosenSizeCells, &FbSize);
+          }
+        }
+      }
+      Pos += Len + Pad;
+    } else if (Token == 4) { // FDT_NOP
+      continue;
+    } else if (Token == 9) { // FDT_END
+      break;
+    } else {
+      return FALSE;
+    }
+  }
+
+  if (!FbFound || !StatusOk || !FormatOk) { return FALSE; }
+
+  // Pass 2: resolve memory-region phandle under /reserved-memory if reg was absent.
+  if ((FbSize == 0) && (FbMemPhandle != 0)) {
+    BOOLEAN InRsv = FALSE;
+    UINT32  RsvAddrCells = 2, RsvSizeCells = 2;
+    BOOLEAN NodeMatch = FALSE;
+    UINT64  NodeBase = 0, NodeSize = 0;
+
+    Pos = 0;
+    Depth = 0;
+    while (Pos + 4 <= End) {
+      UINT32 Token = DarwinBe32 (Struct + Pos);
+      Pos += 4;
+      if (Token == 1) {
+        UINT32 NameStart = Pos;
+        while ((Pos < End) && (Struct[Pos] != 0)) { Pos++; }
+        if (Pos >= End) { return FALSE; }
+        CONST CHAR8 *Name = (CONST CHAR8 *)(Struct + NameStart);
+        UINTN NameLen = Pos - NameStart;
+        Pos++;
+        if ((End - Pos) < ((4 - (Pos & 3)) & 3)) { return FALSE; }
+        Pos += (4 - (Pos & 3)) & 3;
+        Depth++;
+        if ((Depth == 2) && (NameLen == 15) && (CompareMem (Name, "reserved-memory", 15) == 0)) {
+          InRsv = TRUE;
+        } else if (InRsv && (Depth == 3)) {
+          NodeMatch = FALSE;
+          NodeBase = 0;
+          NodeSize = 0;
+        }
+      } else if (Token == 2) {
+        if (Depth == 0) { return FALSE; }
+        if (InRsv && (Depth == 3) && NodeMatch && (NodeSize != 0)) {
+          FbBase = NodeBase;
+          FbSize = NodeSize;
+          break;
+        }
+        if (InRsv && (Depth == 2)) { InRsv = FALSE; }
+        Depth--;
+      } else if (Token == 3) {
+        UINT32 Len, NameOff, Pad;
+        if (End - Pos < 8) { return FALSE; }
+        Len = DarwinBe32 (Struct + Pos);
+        NameOff = DarwinBe32 (Struct + Pos + 4);
+        Pos += 8;
+        if (Len > End - Pos) { return FALSE; }
+        Pad = (4 - (Len & 3)) & 3;
+        if (Pad > End - Pos - Len) { return FALSE; }
+        if (InRsv && (Depth == 2)) {
+          if (DarwinFdtName (Strings, StringsSize, NameOff, "#address-cells", sizeof ("#address-cells")) && (Len == 4)) {
+            RsvAddrCells = DarwinBe32 (Struct + Pos);
+          } else if (DarwinFdtName (Strings, StringsSize, NameOff, "#size-cells", sizeof ("#size-cells")) && (Len == 4)) {
+            RsvSizeCells = DarwinBe32 (Struct + Pos);
+          }
+        } else if (InRsv && (Depth == 3)) {
+          if ((DarwinFdtName (Strings, StringsSize, NameOff, "phandle", sizeof ("phandle")) ||
+               DarwinFdtName (Strings, StringsSize, NameOff, "linux,phandle", sizeof ("linux,phandle"))) &&
+              (Len == 4) && (DarwinBe32 (Struct + Pos) == FbMemPhandle)) {
+            NodeMatch = TRUE;
+          } else if (DarwinFdtName (Strings, StringsSize, NameOff, "reg", sizeof ("reg"))) {
+            UINT32 ABytes = RsvAddrCells * 4;
+            UINT32 SBytes = RsvSizeCells * 4;
+            if (((RsvAddrCells == 1) || (RsvAddrCells == 2)) &&
+                ((RsvSizeCells == 1) || (RsvSizeCells == 2)) &&
+                (Len >= ABytes + SBytes)) {
+              FdtReadCells (Struct + Pos, ABytes, RsvAddrCells, &NodeBase);
+              FdtReadCells (Struct + Pos + ABytes, SBytes, RsvSizeCells, &NodeSize);
+            }
+          }
+        }
+        Pos += Len + Pad;
+      } else if (Token == 4) {
+        continue;
+      } else if (Token == 9) {
+        break;
+      } else {
+        return FALSE;
+      }
+    }
+  }
+
+  if ((FbWidth == 0) || (FbHeight == 0) || (FbWidth > MAX_UINT64 / 4) ||
+      (FbStride < (UINT64)FbWidth * 4) || (FbHeight > MAX_UINT64 / FbStride)) {
+    return FALSE;
+  }
+  {
+    UINT64 NeedBytes = (UINT64)FbStride * (UINT64)FbHeight;
+    if ((FbBase == 0) || (FbBase & 3) || (FbSize < NeedBytes) || (FbBase > MAX_UINT64 - FbSize)) {
+      return FALSE;
+    }
+  }
+  Video[0] = FbBase;
+  Video[1] = 1;
+  Video[2] = FbStride;
+  Video[3] = FbWidth;
+  Video[4] = FbHeight;
+  Video[5] = 32;
+  Print (L"DARWINBOOT: FDT framebuffer base=0x%lx %ux%u stride=%u size=0x%lx\n",
+         FbBase, FbWidth, FbHeight, FbStride, FbSize);
+  return TRUE;
+}
+
 STATIC
 EFI_STATUS
 ReadBootVideo (UINT64 Video[6])
@@ -80,7 +328,10 @@ ReadBootVideo (UINT64 Video[6])
   if (EFI_ERROR (Status)) {
     Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop);
   }
-  if (Status == EFI_NOT_FOUND) { return EFI_SUCCESS; }
+  if (Status == EFI_NOT_FOUND) {
+    ReadFdtSimpleFramebuffer (Video);
+    return EFI_SUCCESS;
+  }
   if (EFI_ERROR (Status)) { return Status; }
   Status = DarwinBootVideoFromGop (Gop, Video);
   if (Status == EFI_UNSUPPORTED) {
@@ -109,6 +360,9 @@ ReadBootVideo (UINT64 Video[6])
         Print (L"DARWINBOOT: GOP accepted as RGBX32 fallback\n");
         return EFI_SUCCESS;
       }
+    }
+    if (ReadFdtSimpleFramebuffer (Video)) {
+      return EFI_SUCCESS;
     }
     ZeroMem (Video, 6 * sizeof (*Video));
     Print (L"DARWINBOOT: continuing headless without linear GOP framebuffer\n");
@@ -991,6 +1245,196 @@ LocateInputs (
 }
 
 STATIC
+BOOLEAN
+AdtPatchNvmeBar0Node (
+  UINT8    *Data,
+  UINTN     Size,
+  UINTN    *Offset,
+  UINTN     Depth,
+  UINTN     ParentPath,
+  UINT64    CpuBar0,
+  UINT64   *ArmIoChild,
+  UINT64   *ArmIoParent,
+  UINT64   *ArmIoSpan,
+  BOOLEAN  *PatchedReg,
+  BOOLEAN  *PatchedChosen
+  )
+{
+  UINT32   Props, Children, Index;
+  UINTN    RegOff = MAX_UINTN, RegLen = 0, RangesOff = MAX_UINTN, ChosenOff = MAX_UINTN;
+  UINTN    Path = 0; // 1=/, 2=/arm-io, 3=/arm-io/nvme, 4=/chosen
+
+  if ((Depth > 8) || (Size - *Offset < 8)) { return FALSE; }
+  Props = U32 (Data + *Offset);
+  Children = U32 (Data + *Offset + 4);
+  *Offset += 8;
+  for (Index = 0; Index < Props; Index++) {
+    UINT32 Length, Padded;
+    CONST CHAR8 *Key;
+    UINTN ValOff;
+    if (Size - *Offset < 36) { return FALSE; }
+    Key = (CONST CHAR8 *)(Data + *Offset);
+    Length = U32 (Data + *Offset + 32);
+    *Offset += 36;
+    Padded = (Length + 3U) & ~3U;
+    if (Padded < Length || (Size - *Offset) < Padded) { return FALSE; }
+    ValOff = *Offset;
+    if (AsciiStrnCmp (Key, "name", 32) == 0) {
+      if ((Depth == 0) && (Length == 12) && (CompareMem (Data + ValOff, "device-tree", 12) == 0)) {
+        Path = 1;
+      } else if ((ParentPath == 1) && (Length == 7) && (CompareMem (Data + ValOff, "arm-io", 7) == 0)) {
+        Path = 2;
+      } else if ((ParentPath == 2) && (Length == 5) && (CompareMem (Data + ValOff, "nvme", 5) == 0)) {
+        Path = 3;
+      } else if ((ParentPath == 1) && (Length == 7) && (CompareMem (Data + ValOff, "chosen", 7) == 0)) {
+        Path = 4;
+      }
+    } else if ((AsciiStrnCmp (Key, "ranges", 32) == 0) && (Length == 24)) {
+      RangesOff = ValOff;
+    } else if ((AsciiStrnCmp (Key, "reg", 32) == 0) && (Length == 16)) {
+      RegOff = ValOff;
+      RegLen = Length;
+    } else if ((AsciiStrnCmp (Key, "tegra-nvme-bar0", 32) == 0) && (Length == 8)) {
+      ChosenOff = ValOff;
+    }
+    *Offset += Padded;
+  }
+  if ((Path == 2) && (RangesOff != MAX_UINTN)) {
+    *ArmIoChild = U64 (Data + RangesOff);
+    *ArmIoParent = U64 (Data + RangesOff + 8);
+    *ArmIoSpan = U64 (Data + RangesOff + 16);
+  } else if ((Path == 3) && (RegOff != MAX_UINTN) && (RegLen == 16) && (*ArmIoSpan > 0) &&
+             (CpuBar0 >= *ArmIoParent) && ((CpuBar0 - *ArmIoParent) < *ArmIoSpan)) {
+    UINT64 NewOff = *ArmIoChild + (CpuBar0 - *ArmIoParent);
+    WriteUnaligned64 ((UINT64 *)(Data + RegOff), NewOff);
+    *PatchedReg = TRUE;
+  } else if ((Path == 4) && (ChosenOff != MAX_UINTN)) {
+    WriteUnaligned64 ((UINT64 *)(Data + ChosenOff), CpuBar0);
+    *PatchedChosen = TRUE;
+  }
+  for (Index = 0; Index < Children; Index++) {
+    if (!AdtPatchNvmeBar0Node (Data, Size, Offset, Depth + 1, Path, CpuBar0, ArmIoChild, ArmIoParent, ArmIoSpan, PatchedReg, PatchedChosen)) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+STATIC
+VOID
+KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
+{
+  EFI_HANDLE  *PciHandles = NULL;
+  UINTN        PciCount = 0;
+  UINTN        PciIdx;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPciIoProtocolGuid, NULL, &PciCount, &PciHandles))) {
+    return;
+  }
+  for (PciIdx = 0; PciIdx < PciCount; PciIdx++) {
+    EFI_PCI_IO_PROTOCOL  *PciIo = NULL;
+    UINTN                 Seg = 0, Bus = 0, Dev = 0, Func = 0;
+    UINT32                Hdr[6];
+    BOOLEAN               IsNvme;
+
+    if (EFI_ERROR (gBS->HandleProtocol (PciHandles[PciIdx], &gEfiPciIoProtocolGuid, (VOID **)&PciIo))) { continue; }
+    if (EFI_ERROR (PciIo->GetLocation (PciIo, &Seg, &Bus, &Dev, &Func))) { continue; }
+    if (EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0, 6, Hdr))) { continue; }
+    IsNvme = (((Hdr[2] >> 24) == 0x01U) && (((Hdr[2] >> 16) & 0xFFU) == 0x08U)) ||
+             ((Hdr[0] & 0xFFFFU) == 0x15B7U);
+    if (!IsNvme) { continue; }
+
+    {
+      EFI_STATUS AttrStatus = PciIo->Attributes (
+                                       PciIo,
+                                       EfiPciIoAttributeOperationEnable,
+                                       EFI_PCI_IO_ATTRIBUTE_MEMORY | EFI_PCI_IO_ATTRIBUTE_BUS_MASTER,
+                                       NULL
+                                       );
+      if (EFI_ERROR (AttrStatus)) {
+        UINT16 Cmd = (UINT16)(Hdr[1] & 0xFFFFU);
+        if ((Cmd & 0x6U) != 0x6U) {
+          Cmd |= 0x6U;
+          PciIo->Pci.Write (PciIo, EfiPciIoWidthUint16, 4, 1, &Cmd);
+        }
+      }
+      PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0, 6, Hdr);
+    }
+
+    {
+      VOID    *Res = NULL;
+      UINT64   BarMin = 0, BarOff = 0, BarLen = 0, CpuBar0 = 0, PciBar0 = 0;
+      if (!EFI_ERROR (PciIo->GetBarAttributes (PciIo, 0, NULL, &Res)) && (Res != NULL)) {
+        UINT8 *Tag = (UINT8 *)Res;
+        if (*Tag == ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR) {
+          EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Q = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Res;
+          BarMin = Q->AddrRangeMin;
+          BarOff = Q->AddrTranslationOffset;
+          BarLen = Q->AddrLen;
+        }
+        FreePool (Res);
+      }
+      PciBar0 = (UINT64)(Hdr[4] & ~0xFU);
+      if ((Hdr[4] & 0x6U) == 0x4U) { PciBar0 |= ((UINT64)Hdr[5] << 32); }
+      Print (L"DARWINBOOT: pci %lu:%02lx:%02lx.%lu id=%04x:%04x cls=%06x cmd=0x%04x bar0=0x%08x bar1=0x%08x min=0x%lx off=0x%lx len=0x%lx\n",
+             (UINT64)Seg, (UINT64)Bus, (UINT64)Dev, (UINT64)Func,
+             Hdr[0] & 0xFFFFU, Hdr[0] >> 16, Hdr[2] >> 8, Hdr[1] & 0xFFFFU,
+             Hdr[4], Hdr[5], BarMin, BarOff, BarLen);
+
+      // Disarm NVIDIA PcieDWControllerDxe ExitBootServicesEvent so C4 stays powered/linked.
+      {
+        EFI_DEVICE_PATH_PROTOCOL *DevPath = NULL;
+        EFI_HANDLE                CtrlHandle = NULL;
+        VOID                     *Proto = NULL;
+
+        if (!EFI_ERROR (gBS->HandleProtocol (PciHandles[PciIdx], &gEfiDevicePathProtocolGuid, (VOID **)&DevPath)) &&
+            (DevPath != NULL) &&
+            !EFI_ERROR (gBS->LocateDevicePath (&mNvidiaPciRootBridgeCfgIoGuid, &DevPath, &CtrlHandle)) &&
+            (CtrlHandle != NULL) &&
+            !EFI_ERROR (gBS->HandleProtocol (CtrlHandle, &mNvidiaPciRootBridgeCfgIoGuid, &Proto)) &&
+            (Proto != NULL) && (((UINTN)Proto & 7) == 0) && ((UINTN)Proto >= 8) &&
+            (ReadUnaligned32 ((CONST UINT32 *)((CONST UINT8 *)Proto - 8)) == SIGNATURE_32 ('P', 'C', 'I', 'E'))) {
+          UINTN Off;
+          for (Off = 8; Off + 32 <= 256; Off += 8) {
+            UINT64 *Words = (UINT64 *)((UINT8 *)Proto + Off);
+            if ((Words[0] == (UINT64)(UINTN)CtrlHandle) &&
+                (Words[3] == 0x20000ULL) &&
+                ((Words[2] & 0xFFF0FFFFULL) == 0x14100000ULL)) {
+              EFI_EVENT  Evt = (EFI_EVENT)(UINTN)Words[1];
+              EFI_STATUS CloseSt = EFI_NOT_FOUND;
+              if ((Words[1] != 0) && ((Words[1] & 7) == 0)) {
+                CloseSt = gBS->CloseEvent (Evt);
+                if (!EFI_ERROR (CloseSt)) { Words[1] = 0; }
+              }
+              Print (L"DARWINBOOT: PCIe keepalive ApplSpace=0x%lx ExitBootServicesEvent=0x%lx close=%r\n",
+                     Words[2], (UINT64)(UINTN)Evt, CloseSt);
+              break;
+            }
+          }
+        }
+      }
+
+      if (BarMin >= 0x2000000000ULL) {
+        CpuBar0 = BarMin;
+      } else if ((PciBar0 >= 0x40000000ULL) && (PciBar0 < 0x48000000ULL)) {
+        CpuBar0 = 0x2428000000ULL + (PciBar0 - 0x40000000ULL);
+      }
+      if ((CpuBar0 >= 0x2000000000ULL) && (Tree != NULL) && (TreeSize >= 8)) {
+        UINTN   Offset = 0;
+        UINT64  ArmIoChild = 0, ArmIoParent = 0, ArmIoSpan = 0;
+        BOOLEAN PatchedReg = FALSE, PatchedChosen = FALSE;
+        AdtPatchNvmeBar0Node (Tree, TreeSize, &Offset, 0, 0, CpuBar0,
+                              &ArmIoChild, &ArmIoParent, &ArmIoSpan,
+                              &PatchedReg, &PatchedChosen);
+        Print (L"DARWINBOOT: NVMe BAR0 cpu=0x%lx adt-reg=%u adt-chosen=%u\n",
+               CpuBar0, PatchedReg ? 1U : 0U, PatchedChosen ? 1U : 0U);
+      }
+    }
+  }
+  if (PciHandles != NULL) { FreePool (PciHandles); }
+}
+
+STATIC
 EFI_STATUS
 EFIAPI
 Boot (
@@ -1456,6 +1900,7 @@ Boot (
       }
     }
   }
+  KeepAliveOrinNvmeAndPatchAdt ((UINT8 *)(UINTN)TreeAddress, TreeSize);
   Print (L"DARWINBOOT: command line: %a\n", CommandLine);
   Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
 
