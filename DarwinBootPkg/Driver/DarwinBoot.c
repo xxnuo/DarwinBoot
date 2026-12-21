@@ -1414,20 +1414,43 @@ KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
         }
       }
 
-      if (BarMin >= 0x2000000000ULL) {
-        CpuBar0 = BarMin;
-      } else if ((PciBar0 >= 0x40000000ULL) && (PciBar0 < 0x48000000ULL)) {
-        CpuBar0 = 0x2428000000ULL + (PciBar0 - 0x40000000ULL);
-      }
-      if ((CpuBar0 >= 0x2000000000ULL) && (Tree != NULL) && (TreeSize >= 8)) {
-        UINTN   Offset = 0;
-        UINT64  ArmIoChild = 0, ArmIoParent = 0, ArmIoSpan = 0;
-        BOOLEAN PatchedReg = FALSE, PatchedChosen = FALSE;
-        AdtPatchNvmeBar0Node (Tree, TreeSize, &Offset, 0, 0, CpuBar0,
-                              &ArmIoChild, &ArmIoParent, &ArmIoSpan,
-                              &PatchedReg, &PatchedChosen);
-        Print (L"DARWINBOOT: NVMe BAR0 cpu=0x%lx adt-reg=%u adt-chosen=%u\n",
-               CpuBar0, PatchedReg ? 1U : 0U, PatchedChosen ? 1U : 0U);
+      // Quiesce EDK2's NVMe Admin Queue before ExitBootServices reclaims EfiBootServicesData.
+      {
+        UINT32 Cc = 0, Csts = 0, CcOff = 0;
+        if (!EFI_ERROR (PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x14, 1, &Cc))) {
+          if ((Cc & 1U) != 0) {
+            Cc &= ~1U;
+            if (!EFI_ERROR (PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, 0, 0x14, 1, &Cc))) {
+              UINTN Poll;
+              CcOff = 1;
+              for (Poll = 0; Poll < 500; Poll++) {
+                if (EFI_ERROR (PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x1C, 1, &Csts)) ||
+                    ((Csts & 1U) == 0)) {
+                  break;
+                }
+                gBS->Stall (1000);
+              }
+            }
+          } else {
+            PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x1C, 1, &Csts);
+          }
+        }
+
+        if (BarMin >= 0x2000000000ULL) {
+          CpuBar0 = BarMin;
+        } else if ((PciBar0 >= 0x40000000ULL) && (PciBar0 < 0x48000000ULL)) {
+          CpuBar0 = 0x2428000000ULL + (PciBar0 - 0x40000000ULL);
+        }
+        if ((CpuBar0 >= 0x2000000000ULL) && (Tree != NULL) && (TreeSize >= 8)) {
+          UINTN   Offset = 0;
+          UINT64  ArmIoChild = 0, ArmIoParent = 0, ArmIoSpan = 0;
+          BOOLEAN PatchedReg = FALSE, PatchedChosen = FALSE;
+          AdtPatchNvmeBar0Node (Tree, TreeSize, &Offset, 0, 0, CpuBar0,
+                                &ArmIoChild, &ArmIoParent, &ArmIoSpan,
+                                &PatchedReg, &PatchedChosen);
+          Print (L"DARWINBOOT: NVMe BAR0 cpu=0x%lx adt-reg=%u adt-chosen=%u nvme-cc-off=%u csts=0x%x\n",
+                 CpuBar0, PatchedReg ? 1U : 0U, PatchedChosen ? 1U : 0U, CcOff, Csts);
+        }
       }
     }
   }
