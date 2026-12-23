@@ -1528,6 +1528,7 @@ KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
     UINT32                Hdr[6];
     BOOLEAN               IsNvme;
     BOOLEAN               IsRtl8125;
+    BOOLEAN               IsRtl8852be;
 
     if (EFI_ERROR (gBS->HandleProtocol (PciHandles[PciIdx], &gEfiPciIoProtocolGuid, (VOID **)&PciIo))) { continue; }
     if (EFI_ERROR (PciIo->GetLocation (PciIo, &Seg, &Bus, &Dev, &Func))) { continue; }
@@ -1536,7 +1537,8 @@ KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
              ((Hdr[0] & 0xFFFFU) == 0x15B7U);
     IsRtl8125 = (Hdr[0] == 0x812510ECU) ||
                 (((Hdr[2] >> 24) == 0x02U) && (((Hdr[2] >> 16) & 0xFFU) == 0x00U));
-    if (!IsNvme && !IsRtl8125) { continue; }
+    IsRtl8852be = (Hdr[0] == 0xB85210ECU) || (Hdr[0] == 0xB85B10ECU);
+    if (!IsNvme && !IsRtl8125 && !IsRtl8852be) { continue; }
 
     {
       EFI_STATUS AttrStatus = PciIo->Attributes (
@@ -1638,7 +1640,28 @@ KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
         StIsr = PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, 2, 0x3C, 1, &IsrAll);
         QuiesceOk = (!EFI_ERROR (StCmd) && !EFI_ERROR (StImr) && !EFI_ERROR (StIsr)) ? 1U : 0U;
         Print (L"DARWINBOOT: RTL8125 keepalive BAR2=0x%lx quiesce=%u\n", CpuBar2, QuiesceOk);
-      } else {
+      } else if (IsRtl8852be) {
+        VOID    *Bar2Res = NULL;
+        UINT64   CpuBar2 = 0;
+        UINT32   Bar2Raw[2] = { 0, 0 };
+        UINT32   SysCfg1 = 0xFFFFFFFFU;
+
+        if (!EFI_ERROR (PciIo->GetBarAttributes (PciIo, 2, NULL, &Bar2Res)) && (Bar2Res != NULL)) {
+          UINT8 *Tag = (UINT8 *)Bar2Res;
+          if (*Tag == ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR) {
+            EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Q = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Bar2Res;
+            CpuBar2 = Q->AddrRangeMin;
+          }
+          FreePool (Bar2Res);
+        }
+        if ((CpuBar2 == 0) &&
+            !EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x18, 2, Bar2Raw))) {
+          CpuBar2 = (UINT64)(Bar2Raw[0] & ~0xFU);
+          if ((Bar2Raw[0] & 0x6U) == 0x4U) { CpuBar2 |= ((UINT64)Bar2Raw[1] << 32); }
+        }
+        PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 2, 0x00F0, 1, &SysCfg1);
+        Print (L"DARWINBOOT: RTL8852BE keepalive BAR2=0x%lx syscfg1=0x%08x\n", CpuBar2, SysCfg1);
+      } else if (IsNvme) {
         // Quiesce EDK2's NVMe Admin Queue before ExitBootServices reclaims EfiBootServicesData.
         UINT32 Cc = 0, Csts = 0, CcOff = 0;
         if (!EFI_ERROR (PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x14, 1, &Cc))) {
