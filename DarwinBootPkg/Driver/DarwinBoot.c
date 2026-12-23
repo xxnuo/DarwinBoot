@@ -6,6 +6,7 @@
 #include <Library/DebugLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiLib.h>
 #include <Guid/HobList.h>
@@ -78,6 +79,61 @@ STATIC EFI_GUID mFdtTableGuid = {
 STATIC EFI_GUID mNvidiaPciRootBridgeCfgIoGuid = {
   0xbcb96ec9, 0xa3f3, 0x414f, { 0x9b, 0xc0, 0x9c, 0xd9, 0x68, 0xf2, 0x0a, 0x39 }
 };
+
+STATIC EFI_GUID mNvidiaXhciControllerProtocolGuid = {
+  0xe516021f, 0x012a, 0x4b1f, { 0x91, 0x5b, 0x2a, 0x6e, 0x05, 0xb2, 0xe9, 0xe2 }
+};
+
+STATIC EFI_GUID mNvidiaUsbPadCtlProtocolGuid = {
+  0xadf12597, 0xf8bd, 0x4f06, { 0xb6, 0x6a, 0xe1, 0x7a, 0xc9, 0xe3, 0x96, 0x4c }
+};
+
+typedef struct _NVIDIA_XHCICONTROLLER_PROTOCOL NVIDIA_XHCICONTROLLER_PROTOCOL;
+
+typedef
+EFI_STATUS
+(EFIAPI *XHCICONTROLLER_GET_BASE_ADDRESS)(
+  IN  NVIDIA_XHCICONTROLLER_PROTOCOL  *This,
+  OUT EFI_PHYSICAL_ADDRESS            *BaseAddress
+  );
+
+typedef
+EFI_STATUS
+(EFIAPI *XHCICONTROLLER_GET_CFG_ADDRESS)(
+  IN  NVIDIA_XHCICONTROLLER_PROTOCOL  *This,
+  OUT EFI_PHYSICAL_ADDRESS            *CfgAddress
+  );
+
+struct _NVIDIA_XHCICONTROLLER_PROTOCOL {
+  XHCICONTROLLER_GET_BASE_ADDRESS  GetBaseAddr;
+  XHCICONTROLLER_GET_CFG_ADDRESS   GetCfgAddr;
+};
+
+STATIC
+UINT8
+XhciMmioRead8 (UINT64 Addr)
+{
+  UINT8  Val = *(volatile UINT8 *)(UINTN)Addr;
+  __asm__ volatile ("dsb sy" ::: "memory");
+  return Val;
+}
+
+STATIC
+UINT32
+XhciMmioRead32 (UINT64 Addr)
+{
+  UINT32  Val = *(volatile UINT32 *)(UINTN)Addr;
+  __asm__ volatile ("dsb sy" ::: "memory");
+  return Val;
+}
+
+STATIC
+VOID
+XhciMmioWrite32 (UINT64 Addr, UINT32 Val)
+{
+  *(volatile UINT32 *)(UINTN)Addr = Val;
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
 
 STATIC
 BOOLEAN
@@ -1322,27 +1378,165 @@ AdtPatchNvmeBar0Node (
 
 STATIC
 VOID
+AppendRtcEpochBootArg (CHAR8 *CommandLine, UINTN CmdSize)
+{
+  EFI_TIME  Time;
+  INT64     Year, Month, Day, Era, Yoe, Doy, Doe, Days, Epoch;
+  UINTN     Len;
+
+  if ((CommandLine == NULL) || (CmdSize < 1024) || (gRT == NULL) || (gRT->GetTime == NULL)) {
+    return;
+  }
+  ZeroMem (&Time, sizeof (Time));
+  if (EFI_ERROR (gRT->GetTime (&Time, NULL))) {
+    return;
+  }
+  if ((Time.Year < 2024) || (Time.Year > 2099) ||
+      (Time.Month < 1) || (Time.Month > 12) ||
+      (Time.Day < 1) || (Time.Day > 31) ||
+      (Time.Hour > 23) || (Time.Minute > 59) || (Time.Second > 59)) {
+    return;
+  }
+  Year = (INT64)Time.Year;
+  Month = (INT64)Time.Month;
+  Day = (INT64)Time.Day;
+  Year -= (Month <= 2) ? 1 : 0;
+  Era = ((Year >= 0) ? Year : (Year - 399)) / 400;
+  Yoe = Year - Era * 400;
+  Doy = (153 * (Month + ((Month > 2) ? -3 : 9)) + 2) / 5 + Day - 1;
+  Doe = Yoe * 365 + Yoe / 4 - Yoe / 100 + Doy;
+  Days = Era * 146097 + Doe - 719468;
+  Epoch = Days * 86400 + (INT64)Time.Hour * 3600 + (INT64)Time.Minute * 60 + (INT64)Time.Second;
+  if ((Time.TimeZone != EFI_UNSPECIFIED_TIMEZONE) && (Time.TimeZone >= -1440) && (Time.TimeZone <= 1440)) {
+    Epoch += (INT64)Time.TimeZone * 60;
+  }
+  if ((Epoch <= 1704067200LL) || (Epoch >= 4102444800LL)) {
+    return;
+  }
+  Print (L"DARWINBOOT: rtc-epoch=%lu (%04u-%02u-%02u %02u:%02u:%02uZ)\n",
+         (UINT64)Epoch, (UINT32)Time.Year, (UINT32)Time.Month, (UINT32)Time.Day,
+         (UINT32)Time.Hour, (UINT32)Time.Minute, (UINT32)Time.Second);
+  if (AsciiStrStr (CommandLine, "rtc-epoch=") != NULL) {
+    return;
+  }
+  Len = AsciiStrLen (CommandLine);
+  if (Len + 22 < 1023) {
+    AsciiSPrint (CommandLine + Len, CmdSize - Len, " rtc-epoch=%lu", (UINT64)Epoch);
+  }
+}
+
+STATIC
+VOID
+KeepAliveOrinXhci (VOID)
+{
+  EFI_HANDLE  *Handles = NULL;
+  UINTN        Count = 0;
+  UINTN        Idx;
+  VOID        *UsbPadCtlProto = NULL;
+  EFI_STATUS   Status;
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &mNvidiaXhciControllerProtocolGuid, NULL, &Count, &Handles);
+  if (EFI_ERROR (Status) || (Count == 0)) {
+    Print (L"DARWINBOOT: XHCI keepalive skipped (%r)\n", Status);
+    if (Handles != NULL) { FreePool (Handles); }
+    return;
+  }
+
+  if (EFI_ERROR (gBS->LocateProtocol (&mNvidiaUsbPadCtlProtocolGuid, NULL, &UsbPadCtlProto))) {
+    UsbPadCtlProto = NULL;
+  }
+
+  for (Idx = 0; Idx < Count; Idx++) {
+    NVIDIA_XHCICONTROLLER_PROTOCOL  *Proto = NULL;
+    EFI_PHYSICAL_ADDRESS             XhciBase = 0;
+    EFI_PHYSICAL_ADDRESS             XhciCfg = 0;
+    UINT64                          *Words;
+    EFI_EVENT                        Evt = NULL;
+    EFI_STATUS                       CloseSt = EFI_NOT_FOUND;
+    UINT32                           Halted = 0;
+
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &mNvidiaXhciControllerProtocolGuid, (VOID **)&Proto)) ||
+        (Proto == NULL)) {
+      continue;
+    }
+    if (EFI_ERROR (Proto->GetBaseAddr (Proto, &XhciBase)) ||
+        EFI_ERROR (Proto->GetCfgAddr (Proto, &XhciCfg))) {
+      continue;
+    }
+    if ((XhciBase != 0x03610000ULL) || (XhciCfg != 0x03600000ULL)) {
+      continue;
+    }
+    if ((((UINTN)Proto & 7) != 0) || ((UINTN)Proto < 8) ||
+        (ReadUnaligned32 ((CONST UINT32 *)((CONST UINT8 *)Proto - 8)) != SIGNATURE_32 ('X', 'H', 'C', 'I'))) {
+      continue;
+    }
+
+    // XHCICONTROLLER_DXE_PRIVATE layout: [0]=GetBaseAddr, [1]=GetCfgAddr, [2]=XusbSoc,
+    // [3]=ImageHandle, [4]=mUsbPadCtlProtocol, [5]=mUsbFwProtocol, [6]=ExitBootServicesEvent.
+    Words = (UINT64 *)Proto;
+    if (Words[3] != (UINT64)(UINTN)Handles[Idx]) {
+      continue;
+    }
+    if ((UsbPadCtlProto != NULL) && (Words[4] != (UINT64)(UINTN)UsbPadCtlProto)) {
+      continue;
+    }
+
+    Evt = (EFI_EVENT)(UINTN)Words[6];
+    if ((Words[6] != 0) && ((Words[6] & 7) == 0)) {
+      CloseSt = gBS->CloseEvent (Evt);
+      if (!EFI_ERROR (CloseSt)) { Words[6] = 0; }
+    }
+
+    // Quiesce XHCI HCD DMA only while XUSB_CFG_1.MEMORY_SPACE == 1 (XUSBC unpowergated).
+    if ((XhciMmioRead32 (XhciCfg + 0x04U) & 0x2U) != 0U) {
+      UINT32  CapLen = XhciMmioRead8 (XhciBase);
+      if ((CapLen >= 0x20U) && (CapLen < 0x100U)) {
+        UINT64  OpBase = XhciBase + (UINT64)CapLen;
+        UINT32  Cmd = XhciMmioRead32 (OpBase + 0x00U);
+        UINTN   Poll;
+        Cmd &= ~((1U << 0) | (1U << 2) | (1U << 3)); // clear RS | INTE | HSEE
+        XhciMmioWrite32 (OpBase + 0x00U, Cmd);
+        for (Poll = 0; Poll < 320; Poll++) {
+          if ((XhciMmioRead32 (OpBase + 0x04U) & (1U << 0)) != 0U) { // USBSTS.HCH
+            Halted = 1U;
+            break;
+          }
+          gBS->Stall (50);
+        }
+      }
+    }
+
+    Print (L"DARWINBOOT: XHCI keepalive base=0x%lx cfg=0x%lx ExitBootServicesEvent=0x%lx close=%r halt=%u\n",
+           XhciBase, XhciCfg, (UINT64)(UINTN)Evt, CloseSt, Halted);
+  }
+
+  FreePool (Handles);
+}
+
+STATIC
+VOID
 KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
 {
   EFI_HANDLE  *PciHandles = NULL;
   UINTN        PciCount = 0;
   UINTN        PciIdx;
 
-  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPciIoProtocolGuid, NULL, &PciCount, &PciHandles))) {
-    return;
-  }
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPciIoProtocolGuid, NULL, &PciCount, &PciHandles))) {
   for (PciIdx = 0; PciIdx < PciCount; PciIdx++) {
     EFI_PCI_IO_PROTOCOL  *PciIo = NULL;
     UINTN                 Seg = 0, Bus = 0, Dev = 0, Func = 0;
     UINT32                Hdr[6];
     BOOLEAN               IsNvme;
+    BOOLEAN               IsRtl8125;
 
     if (EFI_ERROR (gBS->HandleProtocol (PciHandles[PciIdx], &gEfiPciIoProtocolGuid, (VOID **)&PciIo))) { continue; }
     if (EFI_ERROR (PciIo->GetLocation (PciIo, &Seg, &Bus, &Dev, &Func))) { continue; }
     if (EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0, 6, Hdr))) { continue; }
     IsNvme = (((Hdr[2] >> 24) == 0x01U) && (((Hdr[2] >> 16) & 0xFFU) == 0x08U)) ||
              ((Hdr[0] & 0xFFFFU) == 0x15B7U);
-    if (!IsNvme) { continue; }
+    IsRtl8125 = (Hdr[0] == 0x812510ECU) ||
+                (((Hdr[2] >> 24) == 0x02U) && (((Hdr[2] >> 16) & 0xFFU) == 0x00U));
+    if (!IsNvme && !IsRtl8125) { continue; }
 
     {
       EFI_STATUS AttrStatus = PciIo->Attributes (
@@ -1364,24 +1558,26 @@ KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
     {
       VOID    *Res = NULL;
       UINT64   BarMin = 0, BarOff = 0, BarLen = 0, CpuBar0 = 0, PciBar0 = 0;
-      if (!EFI_ERROR (PciIo->GetBarAttributes (PciIo, 0, NULL, &Res)) && (Res != NULL)) {
-        UINT8 *Tag = (UINT8 *)Res;
-        if (*Tag == ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR) {
-          EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Q = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Res;
-          BarMin = Q->AddrRangeMin;
-          BarOff = Q->AddrTranslationOffset;
-          BarLen = Q->AddrLen;
+      if (IsNvme) {
+        if (!EFI_ERROR (PciIo->GetBarAttributes (PciIo, 0, NULL, &Res)) && (Res != NULL)) {
+          UINT8 *Tag = (UINT8 *)Res;
+          if (*Tag == ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR) {
+            EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Q = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Res;
+            BarMin = Q->AddrRangeMin;
+            BarOff = Q->AddrTranslationOffset;
+            BarLen = Q->AddrLen;
+          }
+          FreePool (Res);
         }
-        FreePool (Res);
+        PciBar0 = (UINT64)(Hdr[4] & ~0xFU);
+        if ((Hdr[4] & 0x6U) == 0x4U) { PciBar0 |= ((UINT64)Hdr[5] << 32); }
       }
-      PciBar0 = (UINT64)(Hdr[4] & ~0xFU);
-      if ((Hdr[4] & 0x6U) == 0x4U) { PciBar0 |= ((UINT64)Hdr[5] << 32); }
       Print (L"DARWINBOOT: pci %lu:%02lx:%02lx.%lu id=%04x:%04x cls=%06x cmd=0x%04x bar0=0x%08x bar1=0x%08x min=0x%lx off=0x%lx len=0x%lx\n",
              (UINT64)Seg, (UINT64)Bus, (UINT64)Dev, (UINT64)Func,
              Hdr[0] & 0xFFFFU, Hdr[0] >> 16, Hdr[2] >> 8, Hdr[1] & 0xFFFFU,
              Hdr[4], Hdr[5], BarMin, BarOff, BarLen);
 
-      // Disarm NVIDIA PcieDWControllerDxe ExitBootServicesEvent so C4 stays powered/linked.
+      // Disarm NVIDIA PcieDWControllerDxe ExitBootServicesEvent so C1/C4 stay powered/linked.
       {
         EFI_DEVICE_PATH_PROTOCOL *DevPath = NULL;
         EFI_HANDLE                CtrlHandle = NULL;
@@ -1414,8 +1610,36 @@ KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
         }
       }
 
-      // Quiesce EDK2's NVMe Admin Queue before ExitBootServices reclaims EfiBootServicesData.
-      {
+      if (IsRtl8125) {
+        VOID       *Bar2Res = NULL;
+        UINT64      CpuBar2 = 0;
+        UINT32      Bar2Raw[2] = { 0, 0 };
+        UINT8       CmdOff = 0x00U;
+        UINT32      ImrZero = 0x00000000U;
+        UINT32      IsrAll = 0xFFFFFFFFU;
+        EFI_STATUS  StCmd, StImr, StIsr;
+        UINT32      QuiesceOk;
+
+        if (!EFI_ERROR (PciIo->GetBarAttributes (PciIo, 2, NULL, &Bar2Res)) && (Bar2Res != NULL)) {
+          UINT8 *Tag = (UINT8 *)Bar2Res;
+          if (*Tag == ACPI_QWORD_ADDRESS_SPACE_DESCRIPTOR) {
+            EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Q = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Bar2Res;
+            CpuBar2 = Q->AddrRangeMin;
+          }
+          FreePool (Bar2Res);
+        }
+        if ((CpuBar2 == 0) &&
+            !EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x18, 2, Bar2Raw))) {
+          CpuBar2 = (UINT64)(Bar2Raw[0] & ~0xFU);
+          if ((Bar2Raw[0] & 0x6U) == 0x4U) { CpuBar2 |= ((UINT64)Bar2Raw[1] << 32); }
+        }
+        StImr = PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, 2, 0x38, 1, &ImrZero);
+        StCmd = PciIo->Mem.Write (PciIo, EfiPciIoWidthUint8,  2, 0x37, 1, &CmdOff);
+        StIsr = PciIo->Mem.Write (PciIo, EfiPciIoWidthUint32, 2, 0x3C, 1, &IsrAll);
+        QuiesceOk = (!EFI_ERROR (StCmd) && !EFI_ERROR (StImr) && !EFI_ERROR (StIsr)) ? 1U : 0U;
+        Print (L"DARWINBOOT: RTL8125 keepalive BAR2=0x%lx quiesce=%u\n", CpuBar2, QuiesceOk);
+      } else {
+        // Quiesce EDK2's NVMe Admin Queue before ExitBootServices reclaims EfiBootServicesData.
         UINT32 Cc = 0, Csts = 0, CcOff = 0;
         if (!EFI_ERROR (PciIo->Mem.Read (PciIo, EfiPciIoWidthUint32, 0, 0x14, 1, &Cc))) {
           if ((Cc & 1U) != 0) {
@@ -1455,6 +1679,8 @@ KeepAliveOrinNvmeAndPatchAdt (UINT8 *Tree, UINTN TreeSize)
     }
   }
   if (PciHandles != NULL) { FreePool (PciHandles); }
+  }
+  KeepAliveOrinXhci ();
 }
 
 STATIC
@@ -1752,6 +1978,7 @@ Boot (
   CopyMem (Args->Video, Video, sizeof (Video));
   Args->DeviceTree = Kernel.Base + TreeAddress - Address;
   Args->DeviceTreeLength = (UINT32)TreeSize;
+  AppendRtcEpochBootArg (CommandLine, sizeof (CommandLine));
   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
   if (Request->Ramdisk != NULL) {
